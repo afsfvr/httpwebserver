@@ -37,6 +37,9 @@ public:
     void stop();
     // 获取指定路径的动态库，未缓存则装载，失败返回nullptr
     std::shared_ptr<LibEntry> acquire(const std::string &path);
+    // 查询 webapp 是否存在，并返回其 libmain.so 路径
+    // 缓存未命中时会回退到磁盘检查，保证 inotify 不可用时仍能发现应用
+    bool resolveWebapp(const std::string &name, std::string &libPath);
 
 private:
     DynamicLibCache() = default;
@@ -62,13 +65,18 @@ private:
     void watchLoop(int ifd);
     // 使指定路径的动态库失效，须持有 mutex_
     void invalidateLocked(const std::string &path);
+    void addWebappLocked(const std::string &name);
+    void removeWebappLocked(const std::string &name);
+    void scanWebappsLocked();
+    std::string webappLibPathLocked(const std::string &name) const;
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     int stop_pipe_[2]{-1, -1};
     std::string webapps_root_;
     std::string copy_dir_;
     std::thread watcher_;
     std::unordered_map<std::string, std::shared_ptr<LibEntry>> cache_;
+    std::unordered_map<std::string, std::string> webapps_; // 应用名 -> libmain.so 路径
     std::unordered_map<int, std::string> watches_; // wd -> 监听的目录
 };
 

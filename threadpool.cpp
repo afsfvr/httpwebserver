@@ -38,7 +38,7 @@ bool ThreadPool::cancelAndDeleteJob(Task *work) {
     std::lock_guard lock{ m_mutex };
     for (int i = 0; i < m_thread_num; ++i) {
         std::lock_guard lock{ m_threads[i].mutex };
-        if (work == m_threads[i].ptr || *work == m_threads[i].ptr) {
+        if (work == m_threads[i].ptr) {
             m_threads[i].del = true;
             return true;
         }
@@ -47,7 +47,7 @@ bool ThreadPool::cancelAndDeleteJob(Task *work) {
         return false;
     }
     for (auto iter = m_jobs.begin(); iter != m_jobs.end(); ++iter) {
-        if (work == *iter || *work == *iter) {
+        if (work == *iter) {
             Task *task = *iter;
             m_jobs.erase(iter);
             delete task;
@@ -61,7 +61,7 @@ bool ThreadPool::cancelJob(Task *work) {
     if (work == nullptr) return false;
     std::lock_guard lock{ m_mutex };
     for (auto iter = m_jobs.begin(); iter != m_jobs.end(); ++iter) {
-        if (work == *iter || *work == *iter) {
+        if (work == *iter) {
             m_jobs.erase(iter);
             return true;
         }
@@ -71,8 +71,10 @@ bool ThreadPool::cancelJob(Task *work) {
 
 bool ThreadPool::addJob(Task *work) {
     if (!m_run.load(std::memory_order::memory_order_acquire)) return false;
-    std::lock_guard lock{ m_mutex };
-    m_jobs.push_back(work);
+    {
+        std::lock_guard lock{ m_mutex };
+        m_jobs.push_back(work);
+    }
     m_cond.notify_one();
     return true;
 }

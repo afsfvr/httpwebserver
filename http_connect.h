@@ -54,6 +54,7 @@ private:
     void setCookie();
     void setResponseState(int s, const char *err = nullptr);
     bool runDynamicLib();
+    bool hostError(const std::string &host);
 #ifdef HTTPS
     void handshake();
 #endif
@@ -72,6 +73,7 @@ private:
     std::string method_;
     std::string url_;
     bool keep_alive_;
+    bool require_host_{ false };
 #ifdef HTTPS
     SSL *ssl_;
     bool handshake_;

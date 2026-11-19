@@ -25,7 +25,12 @@ extern "C" void deleteClass(BaseClass* base) {
 Root::Root() {}
 
 std::string Root::doGet(Request *request, Response *response, const std::string &cur_path) {
-    std::string url = request->getUrl().substr(5); // /root
+    const std::string &full = request->getUrl();
+    if (full.find("..") != std::string::npos || full.compare(0, 5, "/root") != 0) {
+        response->sendError(403, "非法请求");
+        return {};
+    }
+    std::string url = full.substr(5); // /root
     if (url.length() == 0 || url.find_first_not_of('/') == std::string::npos) {
         return "resources/index.html";
     }

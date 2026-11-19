@@ -5,7 +5,7 @@
 ## 特性
 
 - **Reactor 并发模型**：主线程 epoll 处理连接的注册与分发，工作线程池处理 I/O 与业务逻辑
-- **HTTP/HTTPS**：基于 OpenSSL 实现 TLS（ALPN 协商），支持 PROXY Protocol V1 头解析
+- **HTTP/HTTPS**：仅支持 HTTP/1.1（其他版本返回 505），基于 OpenSSL 实现 TLS（ALPN 协商），支持 PROXY Protocol V1 头解析
 - **完整方法支持**：GET / HEAD / POST / PUT / DELETE / OPTIONS / TRACE
 - **插件化应用**：每个应用（webapp）编译为动态库，通过 `dlopen` 装载，基于 `inotify` 实现热更新
 - **会话管理**：`Session` + `Cookie` 支持，会话数据可存入 Redis（需内置连接池）

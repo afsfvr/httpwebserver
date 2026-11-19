@@ -1,3 +1,5 @@
+#include <cctype>
+
 #include "base_class.h"
 #include "blacklist.h"
 #include "config.h"
@@ -17,6 +19,16 @@ enum class STATE {
     WRITE,
     CLOSE
 };
+
+// 在指定长度内查找 CRLF，不依赖缓冲区以'\0'结尾，避免满缓冲区时越界读取
+static char *findCrlf(char *data, size_t len) {
+    if (len < 2) return nullptr;
+    char *end = data + len - 1;
+    for (char *p = data; p < end; ++p) {
+        if (p[0] == '\r' && p[1] == '\n') return p;
+    }
+    return nullptr;
+}
 
 /**
  * 1 recv end
@@ -164,7 +176,7 @@ void HttpConnect::drainRequestBody() {
             request_read_byte_ -= n;
             request_body_length_ -= static_cast<size_t>(n);
             memmove(request_buf_, request_buf_ + n, static_cast<size_t>(request_read_byte_));
-            memset(request_buf_ + request_read_byte_, 0, MAX_BUFSIZE - request_read_byte_);
+            request_buf_[request_read_byte_] = '\0';
         }
     }
     char tmp[1024];
@@ -239,8 +251,9 @@ void HttpConnect::init() {
         throw 4;
     }
     keep_alive_ = false;
-    memset(request_buf_, '\0', MAX_BUFSIZE);
+    require_host_ = false;
     request_read_byte_ = 0;
+    request_buf_[0] = '\0';
     request_headers_.clear();
     request_params_.clear();
     state_ = STATE::READ;
@@ -321,12 +334,15 @@ void HttpConnect::readData() {
 #endif
         request_read_byte_ += len;
     }
+    if (request_read_byte_ < MAX_BUFSIZE) {
+        request_buf_[request_read_byte_] = '\0';
+    }
     parse();
 }
 
 void HttpConnect::parse() {
     char *str = request_buf_;
-    char *s = strstr(str, "\r\n");
+    char *s = findCrlf(str, static_cast<size_t>(request_read_byte_));
 #ifndef HTTPS
     if (proxy_need_ && s && url_.empty()) {
         proxy_need_ = false;
@@ -345,7 +361,7 @@ void HttpConnect::parse() {
                 return;
             }
             str = s;
-            s = strstr(str, "\r\n");
+            s = findCrlf(str, static_cast<size_t>(request_read_byte_));
         }
     }
 #endif
@@ -365,10 +381,12 @@ void HttpConnect::parse() {
             break;
         }
         str = s;
-        s = strstr(str, "\r\n");
+        s = findCrlf(str, static_cast<size_t>(request_read_byte_));
     }
     memmove(request_buf_, str, request_read_byte_);
-    memset(request_buf_ + request_read_byte_, 0, MAX_BUFSIZE - request_read_byte_);
+    if (request_read_byte_ < MAX_BUFSIZE) {
+        request_buf_[request_read_byte_] = '\0';
+    }
     if (state_ == STATE::WRITE) {
         auto iter = request_headers_.find("X-Forwarded-For");
         if (iter != request_headers_.end()) {
@@ -378,6 +396,14 @@ void HttpConnect::parse() {
             while (std::getline(ss, item, ',')) {
                 forward_.push_back(util::trim(item));
             }
+        }
+        iter = request_headers_.find("host");
+        std::string host = iter == request_headers_.end() ? std::string{} : util::trim(iter->second);
+        // 只在请求本身未出错时校验 Host
+        if (response_state_ == 0 && (require_host_ || ! host.empty()) && hostError(host)) {
+            SPDLOG_DEBUG("socket: {}, host error: {}", sd_, host);
+            request_headers_["connection"] = "close";
+            setResponseState(400, "<h1>400</h1>");
         }
         modfd(EPOLLOUT);
     } else {
@@ -415,28 +441,33 @@ void HttpConnect::parseLine(char *data) {
         return;
     }
     *http_version++ = '\0';
+    /* if (strcasecmp(http_version, "HTTP/1.1") != 0) { */
+    /*     request_headers_["connection"] = "close"; */
+    /*     state_ = STATE::WRITE; */
+    /*     setResponseState(505, "<h1>505</h1>"); */
+    /*     SPDLOG_WARN("不支持的http版本: {}, 仅支持HTTP/1.1", http_version); */
+    /*     return; */
+    /* } */
+    require_host_ = true;
     data = strchr(url, '?');
     if (data != nullptr) {
         *data++ = '\0';
         parseParam(data);
     }
     url_ = util::urlDecode(url);
-    size_t index = url_.find_first_not_of('/');
-    if (index == std::string::npos) {
-        url_ = Config::getInstance()->getRootUrl();
-    } else {
-        size_t index2 = url_.find_first_of('/', index);
-        std::string path = Config::getInstance()->getWebappsPath();
-        if (index2 == std::string::npos) {
-            path.append(url_.substr(index));
-        } else {
-            path.append(url_.substr(index, (index2 - index)));
-        }
-        path.append("/libmain.so");
-        if (access(path.c_str(), F_OK) == -1) {
-            url_.erase(0, 1);
-            url_.insert(0, Config::getInstance()->getRootUrl());
-        }
+    lib_file_.clear();
+    auto resolveUrlLib = [this]() {
+        const size_t start = url_.find_first_not_of('/');
+        if (start == std::string::npos) return false;
+        const size_t end = url_.find_first_of('/', start);
+        const std::string appName = url_.substr(start,
+            end == std::string::npos ? std::string::npos : end - start);
+        return DynamicLibCache::instance().resolveWebapp(appName, lib_file_);
+    };
+    if (! resolveUrlLib()) {
+        url_.erase(0, 1);
+        url_.insert(0, Config::getInstance()->getRootUrl());
+        if (! resolveUrlLib()) lib_file_.clear();
     }
 }
 
@@ -527,7 +558,7 @@ bool HttpConnect::parseProxyLine(const char *line) {
             ip_ = text;
         }
         port_ = static_cast<int>(sport);
-        SPDLOG_INFO("socket:{} PROXY协议头解析成功, ip: {}, port: {}", sd_, ip_, port_);
+        SPDLOG_DEBUG("socket:{} PROXY协议头解析成功, ip: {}, port: {}", sd_, ip_, port_);
         if (BlackList::getInstance()->contains(ip_)) {
             SPDLOG_INFO("socket:{} 真实ip {} 在黑名单内，关闭连接", sd_, ip_);
             throw 5;
@@ -738,28 +769,22 @@ bool HttpConnect::writeHead() {
 }
 
 void HttpConnect::initWriteLib() {
-    int i1 = -1, i2 = url_.size();
-    for (size_t i = 0; i < url_.size(); i++) {
-        if (i1 == -1) {
-            if (url_[i] != '/') i1 = i;
-        } else {
-            if (url_[i] == '/') {
-                i2 = i;
-                break;
-            }
+    if (lib_file_.empty()) {
+        const size_t start = url_.find_first_not_of('/');
+        if (start == std::string::npos) {
+            setResponseState(400, "<h1>400</h1>");
+            SPDLOG_DEBUG("socket:{},解析动态库路径错误, url: {}", sd_, url_);
+            return;
+        }
+        const size_t end = url_.find_first_of('/', start);
+        const std::string appName = url_.substr(start,
+            end == std::string::npos ? std::string::npos : end - start);
+        if (! DynamicLibCache::instance().resolveWebapp(appName, lib_file_)) {
+            lib_file_.clear();
         }
     }
-    if (i1 == -1 || i2 == 0) {
-        setResponseState(400, "<h1>400</h1>");
-        SPDLOG_DEBUG("socket:{},解析动态库路径错误, url: {}", sd_, url_);
-        return;
-    }
-    Config *config = Config::getInstance();
-    lib_file_ = config->getWebappsPath();
-    lib_file_.append(url_.substr(i1, i2 - i1)).append("/libmain.so");
-    if (! util::isFile(lib_file_)) {
-        SPDLOG_DEBUG("动态库路径错误:{}", lib_file_);
-        lib_file_.clear();
+    if (lib_file_.empty()) {
+        SPDLOG_DEBUG("动态库路径错误, url: {}", url_);
         setResponseState(404, "<h1>404</h1>");
     }
 }
@@ -954,11 +979,13 @@ bool HttpConnect::runDynamicLib() {
     applyConnectionHeader();
     try {
         char filename[256] = {'\0'};
-        c->service(&request_, &response_, lib_file_.substr(0, lib_file_.find_last_of('/') + 1), filename);
+        const std::string lib_dir = lib_file_.substr(0, lib_file_.find_last_of('/') + 1);
+        c->service(&request_, &response_, lib_dir, filename);
         if (filename[0] != '\0' && ! response_write_) {
             std::string name = filename;
-            if (! util::isFile(name)) {
-                name = lib_file_.substr(0, lib_file_.find_last_of('/') + 1) + name;
+            if (name[0] != '/' && name[0] != '\\' &&
+                    name.compare(0, lib_dir.size(), lib_dir) != 0) {
+                name = lib_dir + name;
             }
             initWriteFile(name);
             (entry->destroy)(c);
@@ -1007,6 +1034,27 @@ bool HttpConnect::runDynamicLib() {
     }
     (entry->destroy)(c);
     return true;
+}
+
+bool HttpConnect::hostError(const std::string &host) {
+    if (host.empty()) return true;
+
+    for (const unsigned char c : host) {
+        // 禁止空白、控制字符与路径分隔符
+        if (c <= 0x20 || c == 0x7f || c == '/' || c == '\\') return true;
+    }
+    const size_t colon = host.find(':');
+    if (colon != std::string::npos && colon == host.rfind(':')) {
+        const std::string port = host.substr(colon + 1);
+        if (port.empty() || port.size() > 5) return true;
+        unsigned int value = 0;
+        for (const char c : port) {
+            if (c < '0' || c > '9') return true;
+            value = value * 10 + static_cast<unsigned int>(c - '0');
+        }
+        if (value > 65535) return true;
+    }
+    return false;
 }
 
 #ifdef HTTPS

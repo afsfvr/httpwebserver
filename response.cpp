@@ -242,7 +242,9 @@ void Response::flush() {
     if (! conn_) return;
     if (! conn_->response_write_) {
         conn_->response_chunk_ = false;
-        std::string buf = "HTTP/1.1 ";
+        std::string buf;
+        buf.reserve(512);
+        buf.append("HTTP/1.1 ");
         if (conn_->response_state_ == 0) {
             conn_->response_state_ = 200;
             buf.append("200\r\n");

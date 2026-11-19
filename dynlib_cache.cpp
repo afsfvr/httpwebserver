@@ -12,6 +12,15 @@ static constexpr uint32_t kRootMask = IN_ONLYDIR | IN_CREATE | IN_MOVED_TO | IN_
 static constexpr uint32_t kLibMask = IN_ONLYDIR | IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE;
 static constexpr const char *kLibName = "libmain.so";
 
+// 从应用目录路径（形如 /xxx/webapps/app/）中取出应用名
+static std::string appNameOfDir(const std::string &dir) {
+    std::string name = dir;
+    if (! name.empty() && name.back() == '/') name.pop_back();
+    const size_t pos = name.find_last_of('/');
+    if (pos != std::string::npos) name.erase(0, pos + 1);
+    return name;
+}
+
 DynamicLibCache::LibEntry::~LibEntry() {
     if (handle != nullptr) {
         dlclose(handle);
@@ -32,11 +41,14 @@ void DynamicLibCache::start(const std::string &webappsPath) {
     }
     webapps_root_ = webappsPath.empty() ? "./" : webappsPath;
     if (webapps_root_.back() != '/') webapps_root_.push_back('/');
+    webapps_.clear();
     struct stat st;
     if (::stat(webapps_root_.c_str(), &st) == -1 || !S_ISDIR(st.st_mode)) {
         SPDLOG_WARN("webapps目录{}不存在，动态库将不会热更新", webapps_root_);
         return;
     }
+    // 先扫描应用，确保即使热更新初始化失败也能正常解析 webapp
+    scanWebappsLocked();
     int ifd = inotify_init1(IN_CLOEXEC);
     if (ifd == -1) {
         SPDLOG_WARN("inotify初始化失败: {}, 动态库将不会热更新", strerror(errno));
@@ -66,6 +78,7 @@ void DynamicLibCache::start(const std::string &webappsPath) {
             struct stat dst;
             if (::stat(path.c_str(), &dst) == -1 || !S_ISDIR(dst.st_mode)) continue;
             watchDirectoryLocked(ifd, path + "/", kLibMask);
+            addWebappLocked(dir->d_name);
         }
         closedir(dp);
     }
@@ -104,6 +117,7 @@ void DynamicLibCache::stop() {
         stop_pipe_[1] = -1;
     }
     cache_.clear();
+    webapps_.clear();
     watches_.clear();
     if (! copy_dir_.empty()) {
         try{
@@ -122,6 +136,51 @@ std::shared_ptr<DynamicLibCache::LibEntry> DynamicLibCache::acquire(const std::s
         SPDLOG_INFO("动态链接库{}装载成功", path);
     }
     return entry;
+}
+
+bool DynamicLibCache::resolveWebapp(const std::string &name, std::string &libPath) {
+    std::lock_guard lock(mutex_);
+    auto iter = webapps_.find(name);
+    if (iter == webapps_.end()) {
+        addWebappLocked(name);
+        iter = webapps_.find(name);
+    }
+    if (iter == webapps_.end()) return false;
+    libPath = iter->second;
+    return true;
+}
+
+std::string DynamicLibCache::webappLibPathLocked(const std::string &name) const {
+    return webapps_root_ + name + "/" + kLibName;
+}
+
+void DynamicLibCache::addWebappLocked(const std::string &name) {
+    if (name.empty() || name.find('/') != std::string::npos || webapps_root_.empty()) return;
+    const std::string path = webappLibPathLocked(name);
+    struct stat st;
+    if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        webapps_[name] = path;
+    } else {
+        webapps_.erase(name);
+    }
+}
+
+void DynamicLibCache::removeWebappLocked(const std::string &name) {
+    webapps_.erase(name);
+}
+
+void DynamicLibCache::scanWebappsLocked() {
+    webapps_.clear();
+    DIR *dp = opendir(webapps_root_.c_str());
+    if (dp == nullptr) return;
+    while (struct dirent *dir = readdir(dp)) {
+        if (dir->d_name[0] == '.') continue;
+        std::string path = webapps_root_ + dir->d_name;
+        struct stat dst;
+        if (::stat(path.c_str(), &dst) == -1 || !S_ISDIR(dst.st_mode)) continue;
+        addWebappLocked(dir->d_name);
+    }
+    closedir(dp);
 }
 
 bool DynamicLibCache::ensureCopyDir() {
@@ -265,6 +324,7 @@ void DynamicLibCache::invalidateLocked(const std::string &path) {
 }
 
 void DynamicLibCache::rescan(int ifd) {
+    webapps_.clear();
     DIR *dp = opendir(webapps_root_.c_str());
     if (dp != nullptr) {
         while (struct dirent *dir = readdir(dp)) {
@@ -273,6 +333,7 @@ void DynamicLibCache::rescan(int ifd) {
             struct stat dst;
             if (::stat(path.c_str(), &dst) == -1 || !S_ISDIR(dst.st_mode)) continue;
             watchDirectoryLocked(ifd, path + "/", kLibMask);
+            addWebappLocked(dir->d_name);
         }
         closedir(dp);
     }
@@ -306,19 +367,44 @@ void DynamicLibCache::processEvents(int ifd, char *data, ssize_t count) {
         auto iter = watches_.find(ev->wd);
         if (iter == watches_.end()) continue;
         if (ev->mask & IN_IGNORED) {
+            // 监听被内核移除（目录删除/重命名或 inotify 失效）时同步清理路由缓存
+            const std::string &dir = iter->second;
+            if (dir == webapps_root_) {
+                webapps_.clear();
+            } else {
+                removeWebappLocked(appNameOfDir(dir));
+            }
             watches_.erase(iter);
         } else if (iter->second == webapps_root_) {
             // 应用目录新增或删除
             if (name.empty() || !(ev->mask & IN_ISDIR)) continue;
+            const std::string dir = webapps_root_ + name + "/";
             if (ev->mask & (IN_CREATE | IN_MOVED_TO)) {
-                watchDirectoryLocked(ifd, webapps_root_ + name + "/", kLibMask);
+                watchDirectoryLocked(ifd, dir, kLibMask);
+                addWebappLocked(name);
             } else if (ev->mask & (IN_DELETE | IN_MOVED_FROM)) {
-                invalidateLocked(webapps_root_ + name + "/" + kLibName);
+                removeWebappLocked(name);
+                invalidateLocked(dir + kLibName);
+                for (auto watch = watches_.begin(); watch != watches_.end();) {
+                    if (watch->second == dir) {
+                        inotify_rm_watch(ifd, watch->first);
+                        watch = watches_.erase(watch);
+                    } else {
+                        ++watch;
+                    }
+                }
             }
         } else if (name == kLibName) {
             // libmain.so 发生变更
+            const std::string &dir = iter->second;
+            const std::string appName = appNameOfDir(dir);
+            if (ev->mask & (IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO)) {
+                addWebappLocked(appName);
+            } else if (ev->mask & (IN_MOVED_FROM | IN_DELETE)) {
+                removeWebappLocked(appName);
+            }
             if (ev->mask & (IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE)) {
-                invalidateLocked(iter->second + name);
+                invalidateLocked(dir + name);
             }
         }
     }
