@@ -10,7 +10,7 @@
 - **插件化应用**：每个应用（webapp）编译为动态库，通过 `dlopen` 装载，基于 `inotify` 实现热更新
 - **会话管理**：`Session` + `Cookie` 支持，会话数据可存入 Redis（需内置连接池）
 - **日志系统**：控制台彩色输出 + 滚动文件（默认 10MB x 10 份），支持 7 个日志级别与自定义线程名格式
-- **安全性**：IP 黑名单（持久化到 `black.txt`）、路径合法性校验、Redis 连接池限制并发
+- **安全性**：IP 黑名单（持久化到 `black.txt`）、异常请求自动封禁、可信代理校验、路径合法性校验、Redis 连接池限制并发
 - **守护进程**：支持 `-d` 以 daemon 方式后台运行，优雅退出（SIGINT/SIGQUIT/SIGTERM）
 
 ## 目录结构
@@ -40,7 +40,7 @@
 依赖：Linux、g++ 或 clang++（C++17）、CMake >= 3.5、pthread、dl；启用 HTTPS 需 OpenSSL。
 
 ```bash
-cmake -S . -B build -DBUILD_WEBAPPS=ON   # 可选：-DLOG=ON -DREDIS=ON -DHTTPS=ON -DNGINX=ON
+cmake -S . -B build -DBUILD_WEBAPPS=ON   # 可选：-DLOG=ON -DREDIS=ON -DHTTPS=ON
 cmake --build build -j
 ```
 
@@ -51,7 +51,6 @@ CMake 选项：
 | `LOG` | `ON` | 日志。关闭后以 `NO_LOG` 编译，日志全部失效 |
 | `REDIS` | `OFF` | 会话存储与 Redis 连接池，链接 hiredis |
 | `HTTPS` | `OFF` | TLS 支持，链接 OpenSSL |
-| `NGINX` | `OFF` | nginx 部署模式 |
 | `BUILD_WEBAPPS` | `OFF` | 同时编译 `webapps/` 下的应用插件 |
 
 > 提示：绑定 1024 以下端口需要 root 权限，可通过 `make authorize` 授予可执行文件 `cap_net_bind_service` 能力。
@@ -73,10 +72,46 @@ CMake 选项：
 | `-f` | `--log-file` | 日志文件路径，不指定则仅输出到控制台 |
 | `-w` | `--webapps` | 动态库所在路径，默认为 `工作路径/webapps/` |
 | `-r` | `--root-url` | 根路径（访问 `ip:port` 时的应用），默认 `/root/` |
+| | `--ban-threshold` | 自动封禁阈值，需与 `--ban-window` 同时设置才启用 |
+| | `--ban-window` | 自动封禁统计窗口（秒），需与 `--ban-threshold` 同时设置才启用 |
+| | `--trusted-proxy` | 可信代理 IP 或 CIDR（可重复指定），未指定时拒绝携带代理头的请求 |
 | | `--proxy-protocol` | 启用 PROXY Protocol V1 头解析（非 HTTPS 构建） |
 | `-i` `-P` `-u` `-m` `-M` `-c` 等 | `--redis-*` | Redis 地址/端口/认证与连接池参数（REDIS 构建） |
 | | `--ssl-cert` / `--ssl-key` | TLS 证书与私钥路径（HTTPS 构建） |
 | `-h` | `--help` | 查看帮助 |
+
+### 自动封禁
+
+默认不启用。同时设置 `--ban-threshold` 与 `--ban-window` 后，服务器会按 IP 统计协议级异常请求（如 400/414/431、非法 Host、非法 PROXY 头、请求行/头解析失败）。在 `--ban-window` 秒内异常次数达到 `--ban-threshold` 时，该 IP 会被永久加入黑名单并写入 `black.txt`。新增封禁以追加方式写入，删除或进程退出时才全量原子重写。例如：
+
+```bash
+./main -p 8080 -W /home/user/site --ban-threshold 20 --ban-window 60
+```
+
+### 代理与真实客户端 IP
+
+默认不信任任何代理头，`X-Real-IP`、`X-Forwarded-For` 与 `PROXY Protocol` 均不会被用于覆盖客户端 IP。需要通过 `--trusted-proxy` 显式指定可信代理（支持 IP 与 CIDR，可重复指定）：
+
+```bash
+# 仅信任本机 nginx
+./main -p 8080 -W /home/user/site --trusted-proxy 127.0.0.1
+
+# 信任内网代理网段
+./main -p 8080 -W /home/user/site --trusted-proxy 10.0.0.0/8 --trusted-proxy 2001:db8::/32
+```
+
+解析规则：
+
+- 直连对端不在可信列表中时，携带 `X-Forwarded-For`、`X-Real-IP` 或 `X-Real-Port` 的请求返回 400 并计入异常；未携带代理头的普通直连请求正常处理。
+- 对端可信时，优先解析 `X-Forwarded-For`：从右向左跳过可信代理，取第一个非可信地址作为客户端 IP。
+- 没有可用 `X-Forwarded-For` 时回退到 `X-Real-IP`，非法值会被忽略；`X-Real-Port` 仅在采用 `X-Real-IP` 时生效。
+- 启用 PROXY Protocol 时，仅接受可信代理发来的 `PROXY` 头，否则返回 400；`PROXY` 解析出的来源优先于 HTTP 头，并作为连接级信息在同一 keep-alive 连接的后续请求中保留。
+- 自动封禁永远不会作用于可信代理自身，避免误封代理导致全部客户端不可用。
+
+> 代理头信任完全由运行时 `--trusted-proxy` 控制，无需额外编译选项。
+> nginx 必须使用 `$remote_addr` 生成 `X-Real-IP`/`X-Forwarded-For`，不要直接透传客户端自带的同名请求头。
+
+`Request::getIp()` 返回最终客户端 IP；`Request::getPeerIp()` 返回直连对端 IP（用于排查代理链路或日志记录）。
 
 ## Webapp 开发
 
@@ -112,3 +147,5 @@ set_target_properties(root PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_
 热更新机制：服务器以进程为单位缓存已装载的库，`inotify` 监听 webapps 目录；`libmain.so` 变更后缓存自动失效并重新装载，正在处理的请求通过 `shared_ptr` 持有旧库，结束后才真正卸载。因此运行中直接重新编译插件即可生效，无需重启服务器。
 
 `BaseClass` 中各 `doXxx()` 默认返回 405，只需覆盖关心的方法（见 `base_class.h`）；`service()` 统一分发 HTTP 方法。
+
+webapp 可在业务逻辑中调用 `request->banIp()` 将当前客户端 IP 加入黑名单；返回 `true` 表示本次新增封禁，重复封禁、本地地址或可信代理地址返回 `false`。也可以调用 `request->recordAbnormal()` 上报一次异常行为，由 `--ban-threshold` 与 `--ban-window` 统一判断是否封禁；返回 `true` 表示本次上报触发了封禁。`request->getIp()` 为最终客户端 IP，`request->getPeerIp()` 为直连对端 IP。

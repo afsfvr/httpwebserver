@@ -38,6 +38,12 @@ public:
     const std::map<std::string, std::string, case_insensitive_compare>& getType() const { return type_; }
     bool allowIpv4() const { return ipv4_; }
     bool allowIpv6() const { return ipv6_; }
+    bool isAutoBan() const { return ban_threshold_ > 0 && ban_window_ > 0; }
+    int getBanThreshold() const { return ban_threshold_; }
+    int getBanWindow() const { return ban_window_; }
+    bool hasTrustedProxy() const { return ! trusted_proxies_.empty(); }
+    size_t getTrustedProxyCount() const { return trusted_proxies_.size(); }
+    bool isTrustedProxy(const std::string &ip) const;
 #ifdef HTTPS
     const std::string& getCertPath() const { return cert_; }
     const std::string& getKeyPath() const { return key_; }
@@ -45,7 +51,13 @@ public:
     bool isProxyProtocol() const { return proxy_protocol_; }
 #endif // HTTPS
 private:
+    struct CidrRule {
+        int family{ 0 };
+        unsigned char addr[16]{};
+        int prefix{ 0 };
+    };
     Config();
+    static bool parseCidr(const std::string &value, CidrRule &rule);
     int port_{ 8888 };
     int thread_num_{ 8 };
     std::string work_dir_;
@@ -68,6 +80,9 @@ private:
     std::map<std::string, std::string, case_insensitive_compare> type_;
     bool ipv4_{ false };
     bool ipv6_{ false };
+    int ban_threshold_{ 0 };
+    int ban_window_{ 0 };
+    std::vector<CidrRule> trusted_proxies_;
 #ifdef HTTPS
     std::string cert_;
     std::string key_;

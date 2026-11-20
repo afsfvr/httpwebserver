@@ -1,10 +1,6 @@
 #ifndef UTIL_H_
 #define UTIL_H_
 
-#include <ctime>
-#include <string>
-#include <sys/stat.h>
-
 namespace util {
 
 // ---------------- 日期 ----------------
@@ -40,6 +36,42 @@ inline std::string trim(const std::string &str) {
     if (start == std::string::npos) return "";
     size_t end = str.find_last_not_of(" \t\r\n");
     return str.substr(start, end - start + 1);
+}
+
+// 解析IP地址，IPv4映射的IPv6统一规范化为IPv4
+inline bool parseIp(const std::string &input, int &family, unsigned char addr[16]) {
+    std::string ip = trim(input);
+    std::memset(addr, 0, 16);
+    if (ip.empty()) return false;
+    if (inet_pton(AF_INET, ip.c_str(), addr) == 1) {
+        family = AF_INET;
+        return true;
+    }
+    if (inet_pton(AF_INET6, ip.c_str(), addr) == 1) {
+        in6_addr v6{};
+        std::memcpy(&v6, addr, sizeof(v6));
+        if (IN6_IS_ADDR_V4MAPPED(&v6)) {
+            in_addr v4{};
+            std::memcpy(&v4, addr + 12, sizeof(v4));
+            std::memset(addr, 0, 16);
+            std::memcpy(addr, &v4, sizeof(v4));
+            family = AF_INET;
+        } else {
+            family = AF_INET6;
+        }
+        return true;
+    }
+    return false;
+}
+
+// 返回规范化后的IP字符串，非法地址返回空串
+inline std::string canonicalIp(const std::string &input) {
+    int family = 0;
+    unsigned char addr[16] = {};
+    if (! parseIp(input, family, addr)) return "";
+    char text[INET6_ADDRSTRLEN] = {};
+    if (inet_ntop(family, addr, text, sizeof(text)) == nullptr) return "";
+    return text;
 }
 
 // 十六进制字符转0~15数值，非合法字符返回0（urlDecode内部辅助）

@@ -1,5 +1,3 @@
-#include <cctype>
-
 #include "base_class.h"
 #include "blacklist.h"
 #include "config.h"
@@ -45,7 +43,7 @@ HttpConnect::HttpConnect(const int &epollfd, const int &pipe,
 #ifdef HTTPS
         SSL *ssl,
 #endif
-        const int &sd, const std::string &ip, const int &port): epollfd_{epollfd}, pipe_{pipe}, sd_{sd}, ip_{ip}, port_{port},
+        const int &sd, const std::string &ip, const int &port): epollfd_{epollfd}, pipe_{pipe}, sd_{sd}, ip_{ip}, peer_ip_{ip}, origin_ip_{ip}, port_{port}, peer_port_{port}, origin_port_{port},
 #ifdef HTTPS
         ssl_{ssl},
 #endif
@@ -257,6 +255,9 @@ void HttpConnect::init() {
     request_headers_.clear();
     request_params_.clear();
     state_ = STATE::READ;
+    ip_ = origin_ip_;
+    port_ = origin_port_;
+    client_ip_resolved_ = connection_ip_resolved_;
     method_.clear();
     url_.clear();
     response_send_byte_ = 0;
@@ -271,7 +272,6 @@ void HttpConnect::init() {
     response_size_ = 0;
     response_headers_.clear();
     response_cookies_.clear();
-    forward_.clear();
     response_headers_.emplace("Content-Encoding", "identity");
 #ifdef HTTPS
     response_headers_.emplace("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
@@ -282,6 +282,7 @@ void HttpConnect::readData() {
     if (request_read_byte_ == MAX_BUFSIZE) {
         request_buf_[request_read_byte_ - 1] = '\0';
         request_headers_["connection"] = "close";
+        recordAbnormal();
         if (url_.empty()) {
             setResponseState(414, "<h1>414</h1>");
             SPDLOG_WARN("请求URI过大，超过缓冲区大小:{}", request_buf_);
@@ -347,12 +348,23 @@ void HttpConnect::parse() {
     if (proxy_need_ && s && url_.empty()) {
         proxy_need_ = false;
         if (s - str >= 6 && memcmp(str, "PROXY ", 6) == 0) {
+            if (! Config::getInstance()->isTrustedProxy(peer_ip_)) {
+                SPDLOG_WARN("socket:{} 来自非可信代理{}的PROXY协议头，拒绝", sd_, peer_ip_);
+                recordAbnormal();
+                request_headers_["connection"] = "close";
+                state_ = STATE::WRITE;
+                setResponseState(400, "<h1>400</h1>");
+                setCookie();
+                modfd(EPOLLOUT);
+                return;
+            }
             *s++ = '\0';
             *s++ = '\0';
             size_t len = strlen(str) + 2;
             request_read_byte_ -= len;
             if (! parseProxyLine(str)) {
                 SPDLOG_WARN("socket:{} PROXY协议头非法: {}", sd_, str);
+                recordAbnormal();
                 request_headers_["connection"] = "close";
                 state_ = STATE::WRITE;
                 setResponseState(400, "<h1>400</h1>");
@@ -388,20 +400,13 @@ void HttpConnect::parse() {
         request_buf_[request_read_byte_] = '\0';
     }
     if (state_ == STATE::WRITE) {
-        auto iter = request_headers_.find("X-Forwarded-For");
-        if (iter != request_headers_.end()) {
-            std::stringstream ss{iter->second};
-            std::string item;
-
-            while (std::getline(ss, item, ',')) {
-                forward_.push_back(util::trim(item));
-            }
-        }
-        iter = request_headers_.find("host");
+        resolveClientIp();
+        auto iter = request_headers_.find("host");
         std::string host = iter == request_headers_.end() ? std::string{} : util::trim(iter->second);
         // 只在请求本身未出错时校验 Host
         if (response_state_ == 0 && (require_host_ || ! host.empty()) && hostError(host)) {
             SPDLOG_DEBUG("socket: {}, host error: {}", sd_, host);
+            recordAbnormal();
             request_headers_["connection"] = "close";
             setResponseState(400, "<h1>400</h1>");
         }
@@ -412,13 +417,10 @@ void HttpConnect::parse() {
 }
 
 void HttpConnect::parseLine(char *data) {
-#ifdef USE_NGINX
-    SPDLOG_INFO("socket:{} request:{}", sd_, data);
-#else
     SPDLOG_INFO("socket:{} request:{}, ip: {}, port: {}", sd_, data, ip_, port_);
-#endif
     char *url = strpbrk(data, " \t");
     if (url == nullptr) {
+        recordAbnormal();
         request_headers_["connection"] = "close";
         state_ = STATE::WRITE;
         setResponseState(400, "<h1>400</h1>");
@@ -434,6 +436,7 @@ void HttpConnect::parseLine(char *data) {
     data = url;
     char *http_version = strpbrk(url, " \t");
     if (http_version == nullptr) {
+        recordAbnormal();
         request_headers_["connection"] = "close";
         state_ = STATE::WRITE;
         setResponseState(400, "<h1>400</h1>");
@@ -477,6 +480,7 @@ void HttpConnect::parseHead(char *data) {
     if (value == nullptr) {
         state_ = STATE::WRITE;
         if (data[0] != '\0') {
+            recordAbnormal();
             request_headers_["connection"] = "close";
             setResponseState(400, "<h1>400</h1>");
             SPDLOG_ERROR("解析请求头出错, 未找到':', data: {}", data);
@@ -486,15 +490,70 @@ void HttpConnect::parseHead(char *data) {
     *value++ = '\0';
     value += strspn(value, " ");
     request_headers_.emplace(data, value);
-#ifdef USE_NGINX
-    if (strncasecmp("x-real-", data, 7) == 0) {
-        if (strncasecmp("ip", data + 7, 2) == 0) {
-            ip_ = value;
-        } else if (strncasecmp("port", data + 7, 4) == 0) {
-            port_ = atoi(value);
+}
+
+void HttpConnect::resolveClientIp() {
+    if (client_ip_resolved_) return; // PROXY Protocol 已给出真实来源
+    Config *config = Config::getInstance();
+    if (! config->isTrustedProxy(peer_ip_)) {
+        // 非可信来源携带代理头，视为伪造请求
+        if (response_state_ == 0 &&
+            (request_headers_.find("X-Forwarded-For") != request_headers_.end() ||
+             request_headers_.find("X-Real-IP") != request_headers_.end() ||
+             request_headers_.find("X-Real-Port") != request_headers_.end())) {
+            SPDLOG_WARN("socket:{} 来自非可信来源{}的代理头，拒绝", sd_, peer_ip_);
+            recordAbnormal();
+            request_headers_["connection"] = "close";
+            setResponseState(400, "<h1>400</h1>");
+        }
+        return;
+    }
+
+    auto xff = request_headers_.find("X-Forwarded-For");
+    if (xff != request_headers_.end()) {
+        std::vector<std::string> chain;
+        std::stringstream ss{xff->second};
+        std::string item;
+        bool valid = true;
+        while (std::getline(ss, item, ',')) {
+            std::string ip = util::canonicalIp(util::trim(item));
+            if (ip.empty()) {
+                valid = false;
+                break;
+            }
+            chain.push_back(ip);
+        }
+        if (valid && ! chain.empty()) {
+            // 从右向左跳过可信代理，第一个非可信地址即真实客户端
+            for (auto iter = chain.rbegin(); iter != chain.rend(); ++iter) {
+                if (! config->isTrustedProxy(*iter)) {
+                    ip_ = *iter;
+                    client_ip_resolved_ = true;
+                    return;
+                }
+            }
+        } else if (! valid) {
+            SPDLOG_DEBUG("socket:{} X-Forwarded-For格式非法，已忽略", sd_);
         }
     }
-#endif
+
+    auto real = request_headers_.find("X-Real-IP");
+    if (real != request_headers_.end()) {
+        std::string ip = util::canonicalIp(util::trim(real->second));
+        if (! ip.empty() && ! config->isTrustedProxy(ip)) {
+            ip_ = ip;
+            client_ip_resolved_ = true;
+            auto realPort = request_headers_.find("X-Real-Port");
+            if (realPort != request_headers_.end()) {
+                char *end = nullptr;
+                errno = 0;
+                const long p = std::strtol(realPort->second.c_str(), &end, 10);
+                if (errno == 0 && end != realPort->second.c_str() && *end == '\0' && p > 0 && p <= 65535) {
+                    port_ = static_cast<int>(p);
+                }
+            }
+        }
+    }
 }
 
 void HttpConnect::parseParam(char *data) {
@@ -558,6 +617,10 @@ bool HttpConnect::parseProxyLine(const char *line) {
             ip_ = text;
         }
         port_ = static_cast<int>(sport);
+        origin_ip_ = ip_;
+        origin_port_ = port_;
+        connection_ip_resolved_ = true;
+        client_ip_resolved_ = true;
         SPDLOG_DEBUG("socket:{} PROXY协议头解析成功, ip: {}, port: {}", sd_, ip_, port_);
         if (BlackList::getInstance()->contains(ip_)) {
             SPDLOG_INFO("socket:{} 真实ip {} 在黑名单内，关闭连接", sd_, ip_);
@@ -946,6 +1009,18 @@ void HttpConnect::setCookie() {
         }
     }
 #endif
+}
+
+bool HttpConnect::recordAbnormal() {
+    Config *config = Config::getInstance();
+    if (! config->isAutoBan()) return false;
+    const std::string &target = client_ip_resolved_ ? ip_ : peer_ip_;
+    if (config->isTrustedProxy(target)) {
+        // 避免把可信代理本身封禁，导致所有经代理的客户端不可用
+        SPDLOG_DEBUG("socket:{} 跳过对可信代理{}的自动封禁", sd_, target);
+        return false;
+    }
+    return BlackList::getInstance()->recordAbnormal(target, config->getBanThreshold(), config->getBanWindow());
 }
 
 void HttpConnect::setResponseState(int s, const char *str) {

@@ -1,14 +1,6 @@
 #ifndef DYNLIB_CACHE_H_
 #define DYNLIB_CACHE_H_
 
-#include <cstdint>
-#include <ctime>
-#include <memory>
-#include <mutex>
-#include <string>
-#include <thread>
-#include <unordered_map>
-
 // 注意：base_class.h 在头文件内定义了 BaseClass 的方法实现，
 // 只能被单个 .cpp 引用，这里仅使用前置声明。
 class BaseClass;

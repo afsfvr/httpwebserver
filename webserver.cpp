@@ -155,6 +155,22 @@ WebServer::WebServer():
     ev.events = EPOLLIN;
     epoll_ctl(m_epollfd, EPOLL_CTL_ADD, m_pipe[0], &ev);
     BlackList::getInstance()->load();
+    if (Config::getInstance()->isAutoBan()) {
+        SPDLOG_INFO("自动封禁已启用：{}秒内异常请求达到{}次将加入黑名单",
+            Config::getInstance()->getBanWindow(), Config::getInstance()->getBanThreshold());
+    } else {
+        SPDLOG_INFO("自动封禁未启用，可通过--ban-threshold和--ban-window同时设置启用");
+    }
+    if (Config::getInstance()->hasTrustedProxy()) {
+        SPDLOG_INFO("可信代理已配置（共{}条规则），代理头仅对可信来源生效", Config::getInstance()->getTrustedProxyCount());
+    } else {
+        SPDLOG_WARN("未配置--trusted-proxy，携带代理头的请求将被拒绝");
+#ifndef HTTPS
+        if (Config::getInstance()->isProxyProtocol()) {
+            SPDLOG_WARN("未配置--trusted-proxy，PROXY Protocol头将被拒绝");
+        }
+#endif
+    }
 
     m_pool = new ThreadPool;
 }

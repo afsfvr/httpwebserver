@@ -1,4 +1,6 @@
 #include "request.h"
+#include "blacklist.h"
+#include "config.h"
 #include "http_connect.h"
 
 Request::Request(HttpConnect *conn): conn_{conn} {}
@@ -31,6 +33,24 @@ const std::string &Request::getIp() const {
     static const std::string empty;
     if (conn_) return conn_->ip_;
     return empty;
+}
+
+const std::string &Request::getPeerIp() const {
+    static const std::string empty;
+    if (conn_) return conn_->peer_ip_;
+    return empty;
+}
+
+bool Request::banIp() const {
+    if (conn_ == nullptr) return false;
+    const std::string &target = conn_->client_ip_resolved_ ? conn_->ip_ : conn_->peer_ip_;
+    if (Config::getInstance()->isTrustedProxy(target)) return false;
+    return BlackList::getInstance()->add(target, true);
+}
+
+bool Request::recordAbnormal() const {
+    if (conn_ == nullptr) return false;
+    return conn_->recordAbnormal();
 }
 
 const std::map<std::string, std::string, case_insensitive_compare> &Request::getHeaders() const {

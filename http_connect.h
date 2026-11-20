@@ -44,6 +44,7 @@ private:
     void parseLine(char *data);
     void parseHead(char *data);
     void parseParam(char *data);
+    void resolveClientIp(); // 解析当前请求的真实客户端 IP
 #ifndef HTTPS
     bool parseProxyLine(const char *line);
 #endif
@@ -53,6 +54,7 @@ private:
     void initWriteFile(const std::string &filename);
     void setCookie();
     void setResponseState(int s, const char *err = nullptr);
+    bool recordAbnormal();
     bool runDynamicLib();
     bool hostError(const std::string &host);
 #ifdef HTTPS
@@ -67,13 +69,20 @@ private:
     int pipe_;
     int sd_;
     STATE state_;
-    std::string ip_;
-    int port_;
-    std::vector<std::string> forward_;
+    std::string ip_;          // 当前请求生效的客户端 IP
+    std::string peer_ip_;     // socket 直连对端 IP
+    std::string origin_ip_;   // 连接级客户端 IP：普通连接为 peer，PROXY Protocol 解析后为真实来源
+    int port_;                // 当前请求生效的客户端端口
+    int peer_port_;           // socket 直连对端端口
+    int origin_port_;         // 连接级客户端端口，与 origin_ip_ 对应
     std::string method_;
     std::string url_;
     bool keep_alive_;
     bool require_host_{ false };
+    // 当前请求的 ip_/port_ 是否已解析为真实客户端（来自可信代理头或 PROXY Protocol）
+    bool client_ip_resolved_{ false };
+    // 连接级来源是否由 PROXY Protocol 解析得到，keep-alive 后续请求沿用该来源
+    bool connection_ip_resolved_{ false };
 #ifdef HTTPS
     SSL *ssl_;
     bool handshake_;

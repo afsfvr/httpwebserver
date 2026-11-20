@@ -35,6 +35,9 @@ public:
     const std::string &getMethod() const;
     const std::string &getUrl() const;
     const std::string &getIp() const;
+    const std::string &getPeerIp() const;
+    bool banIp() const;
+    bool recordAbnormal() const;
     const std::map<std::string, std::string, case_insensitive_compare> &getHeaders() const;
     const std::map<std::string, std::string> &getParams() const;
     std::optional<std::string> getHeader(const std::string &key) const;

@@ -1,11 +1,5 @@
 #include "dynlib_cache.h"
 
-#include <cerrno>
-#include <cstring>
-
-#include <dirent.h>
-#include <sys/inotify.h>
-
 // webapps根目录：监听应用目录的创建与删除
 static constexpr uint32_t kRootMask = IN_ONLYDIR | IN_CREATE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE;
 // 应用目录：监听其中 libmain.so 的变更

@@ -1,13 +1,6 @@
 #ifndef THREADPOOL_H_
 #define THREADPOOL_H_
 
-#include <unistd.h>
-#include <deque>
-#include <atomic>
-#include <mutex>
-#include <thread>
-#include <condition_variable>
-
 #include "config.h"
 
 class Task {

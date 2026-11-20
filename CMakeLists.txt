@@ -15,7 +15,6 @@ set(NOCOLOR "${ESC}[0m")
 option(LOG "Enable log" ON)
 option(REDIS "Enable redis" OFF)
 option(HTTPS "Enable https" OFF)
-option(NGINX "Enable nginx mode" OFF)
 option(BUILD_WEBAPPS "Build all webapps modules" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -54,9 +53,6 @@ if(HTTPS)
     find_package(OpenSSL REQUIRED)
     target_link_libraries(${PROJECT_NAME} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif(HTTPS)
-if(NGINX)
-    target_compile_definitions(${PROJECT_NAME} PRIVATE USE_NGINX)
-endif(NGINX)
 target_compile_definitions(${PROJECT_NAME} PRIVATE
     $<$<CONFIG:Debug>:DEBUG>
     $<$<CONFIG:Release>:RELEASE;NDEBUG>

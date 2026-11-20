@@ -1,4 +1,5 @@
 #include "config.h"
+#include "util.h"
 
 Config::Config() {
     type_.emplace("css", "text/css");
@@ -23,6 +24,50 @@ Config::Config() {
 Config *Config::getInstance() {
     static Config config;
     return &config;
+}
+
+bool Config::parseCidr(const std::string &value, CidrRule &rule) {
+    std::string ipPart = value;
+    std::string prefixPart;
+    const size_t slash = value.find('/');
+    const bool hasPrefix = slash != std::string::npos;
+    if (hasPrefix) {
+        ipPart = value.substr(0, slash);
+        prefixPart = value.substr(slash + 1);
+    }
+    if (! util::parseIp(ipPart, rule.family, rule.addr)) return false;
+    const int maxPrefix = rule.family == AF_INET ? 32 : 128;
+    if (! hasPrefix) {
+        rule.prefix = maxPrefix;
+        return true;
+    }
+    if (prefixPart.empty()) return false;
+    char *end = nullptr;
+    errno = 0;
+    const long prefix = std::strtol(prefixPart.c_str(), &end, 10);
+    if (errno != 0 || end == prefixPart.c_str() || *end != '\0' || prefix < 0 || prefix > maxPrefix) {
+        return false;
+    }
+    rule.prefix = static_cast<int>(prefix);
+    return true;
+}
+
+bool Config::isTrustedProxy(const std::string &ip) const {
+    int family = 0;
+    unsigned char addr[16] = {};
+    if (! util::parseIp(ip, family, addr)) return false;
+    for (const auto &rule : trusted_proxies_) {
+        if (rule.family != family) continue;
+        const int full = rule.prefix / 8;
+        const int rem = rule.prefix % 8;
+        if (full > 0 && std::memcmp(addr, rule.addr, static_cast<size_t>(full)) != 0) continue;
+        if (rem != 0) {
+            const unsigned char mask = static_cast<unsigned char>(0xFFu << (8 - rem));
+            if ((addr[full] & mask) != (rule.addr[full] & mask)) continue;
+        }
+        return true;
+    }
+    return false;
 }
 
 void Config::parse(int argc, char *argv[]) {
@@ -51,6 +96,9 @@ void Config::parse(int argc, char *argv[]) {
 #endif // NO_LOG
         {"webapps", 1, nullptr, 'w'},
         {"root-url", 1, nullptr, 'r'},
+        {"ban-threshold", 1, nullptr, 0},
+        {"ban-window", 1, nullptr, 0},
+        {"trusted-proxy", 1, nullptr, 0},
 #ifdef USE_REDIS
 #define REDIS_STR "i:P:u:m:M:c:"
         {"redis-ip", 1, nullptr, 'i'},
@@ -68,21 +116,31 @@ void Config::parse(int argc, char *argv[]) {
     int index = 0, c = -1;
     while ((c = getopt_long(argc, argv, "46p:t:W:d" LOG_STR "w:r:" REDIS_STR "h", argarr, &index)) >= 0) {
         switch (c) {
-#ifdef HTTPS
         case 0:
-            if (strncmp(argarr[index].name, "ssl-cert", 8) == 0) {
+            if (strcmp(argarr[index].name, "ban-threshold") == 0) {
+                this->ban_threshold_ = atoi(optarg);
+            } else if (strcmp(argarr[index].name, "ban-window") == 0) {
+                this->ban_window_ = atoi(optarg);
+            } else if (strcmp(argarr[index].name, "trusted-proxy") == 0) {
+                CidrRule rule;
+                if (! parseCidr(optarg, rule)) {
+                    std::cerr << "可信代理地址非法: " << optarg << std::endl;
+                    exit(1);
+                }
+                trusted_proxies_.push_back(rule);
+            }
+#ifdef HTTPS
+            else if (strncmp(argarr[index].name, "ssl-cert", 8) == 0) {
                 cert_ = optarg;
             } else if (strncmp(argarr[index].name, "ssl-key", 7) == 0) {
                 key_ = optarg;
             }
-            break;
 #else // HTTPS
-        case 0:
-            if (strncmp(argarr[index].name, "proxy-protocol", 14) == 0) {
+            else if (strncmp(argarr[index].name, "proxy-protocol", 14) == 0) {
                 this->proxy_protocol_ = true;
             }
-            break;
 #endif // HTTPS
+            break;
         case '4':
             this->ipv4_ = true;
             break;
@@ -179,6 +237,9 @@ void Config::parse(int argc, char *argv[]) {
 #endif //NO_LOG
             std::cout << "-w\t--webapps\t\t动态库所在路径，默认为工作目录下的webapps目录" << std::endl;
             std::cout << "-r\t--root-url\t\t根路径，即访问ip:port的路径,默认为/root/" << std::endl;
+            std::cout << "\t--ban-threshold\t\t自动封禁阈值，需与--ban-window同时设置才启用" << std::endl;
+            std::cout << "\t--ban-window\t\t自动封禁统计窗口秒数，需与--ban-threshold同时设置才启用" << std::endl;
+            std::cout << "\t--trusted-proxy\t\t可信代理IP或CIDR，可重复指定，未指定时拒绝代理头" << std::endl;
 #ifdef USE_REDIS
             std::cout << "-i\t--redis-ip\t\tredis的ip地址，默认为127.0.0.1" << std::endl;
             std::cout << "-P\t--redis-port\t\tredis的端口，默认为6379" << std::endl;
@@ -198,6 +259,16 @@ void Config::parse(int argc, char *argv[]) {
 
     if (!ipv4_ && !ipv6_) {
         ipv4_ = ipv6_ = true;
+    }
+    if (ban_threshold_ < 0) {
+        ban_threshold_ = 0;
+    }
+    if (ban_window_ < 0) {
+        ban_window_ = 0;
+    }
+    if ((ban_threshold_ > 0) != (ban_window_ > 0)) {
+        std::cerr << "自动封禁需同时设置 --ban-threshold 和 --ban-window，已禁用" << std::endl;
+        ban_threshold_ = ban_window_ = 0;
     }
     if (work_dir_.length() == 0) {
         char *buf = get_current_dir_name();
