@@ -150,14 +150,21 @@ void HttpConnect::parseRequestBodyLength() {
     }
 }
 
-bool HttpConnect::waitFd(short events) {
+bool HttpConnect::waitIo(short events, int timeout_ms) {
+    return waitIo(events, util::IoDeadline(timeout_ms));
+}
+
+bool HttpConnect::waitIo(short events, const util::IoDeadline &deadline) {
     struct pollfd pfd{};
     pfd.fd = sd_;
     pfd.events = events;
     while (true) {
-        int ret = poll(&pfd, 1, 5000);
+        const int timeout_ms = deadline.remainingMs();
+        if (timeout_ms == 0) return false; // 已到期
+        int ret = poll(&pfd, 1, timeout_ms);
         if (ret > 0) return true;
-        if (ret == -1 && errno == EINTR) continue;
+        if (ret == 0) return false; // 超时
+        if (errno == EINTR) continue; // 按剩余时间重新计算
         return false;
     }
 }
@@ -187,15 +194,16 @@ void HttpConnect::drainRequestBody() {
             int err = SSL_get_error(ssl_, ret);
             if (err == SSL_ERROR_ZERO_RETURN) throw 1; // 对端正常关闭了连接
             if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-                if (! waitFd(err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT)) {
+                if (! waitIo(err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, 5000)) {
                     SPDLOG_WARN("socket:{}等待请求体超时,关闭连接", sd_);
                     throw 4;
                 }
                 continue;
             }
             if (err == SSL_ERROR_SYSCALL) {
+                if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    if (! waitFd(POLLIN)) {
+                    if (! waitIo(POLLIN, 5000)) {
                         SPDLOG_WARN("socket:{}等待请求体超时,关闭连接", sd_);
                         throw 4;
                     }
@@ -220,11 +228,12 @@ void HttpConnect::drainRequestBody() {
         ssize_t len = recv(sd_, tmp, min, 0);
         if (len == 0) throw 1; // 对端关闭了连接
         if (len == -1) {
+            if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK) {
                 SPDLOG_ERROR("sd:{},丢弃请求体recv:{}", sd_, strerror(errno));
                 throw 4;
             }
-            if (! waitFd(POLLIN)) {
+            if (! waitIo(POLLIN, 5000)) {
                 SPDLOG_WARN("socket:{}等待请求体超时,关闭连接", sd_);
                 throw 4;
             }
@@ -304,6 +313,7 @@ void HttpConnect::readData() {
             if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) break;
             if (err == SSL_ERROR_ZERO_RETURN) throw 101; // 对端正常关闭了连接
             if (err == SSL_ERROR_SYSCALL) {
+                if (errno == EINTR) continue;
                 if (errno != EAGAIN && errno != EWOULDBLOCK) {
                     SPDLOG_ERROR("sd:{}, ssl: {}, recv error: {}", sd_, err, strerror(errno));
                     throw 101;
@@ -326,6 +336,7 @@ void HttpConnect::readData() {
         ssize_t len = recv(sd_, request_buf_ + request_read_byte_, MAX_BUFSIZE - request_read_byte_, 0);
         if (len == 0) throw 1;
         if (len == -1) {
+            if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK) {
                 SPDLOG_ERROR("sd:{},recv:{}", sd_, strerror(errno));
                 throw 101;
@@ -1051,63 +1062,77 @@ bool HttpConnect::runDynamicLib() {
     auto entry = DynamicLibCache::instance().acquire(lib_file_);
     if (entry == nullptr) return false;
     auto c = (entry->create)();
-    applyConnectionHeader();
-    try {
-        char filename[256] = {'\0'};
-        const std::string lib_dir = lib_file_.substr(0, lib_file_.find_last_of('/') + 1);
-        c->service(&request_, &response_, lib_dir, filename);
-        if (filename[0] != '\0' && ! response_write_) {
-            std::string name = filename;
-            if (name[0] != '/' && name[0] != '\\' &&
-                    name.compare(0, lib_dir.size(), lib_dir) != 0) {
-                name = lib_dir + name;
-            }
-            initWriteFile(name);
-            (entry->destroy)(c);
-            return true;
+    if (c == nullptr) return false;
+    struct LibGuard {
+        void (*destroy)(BaseClass *){nullptr};
+        BaseClass *ptr{nullptr};
+        ~LibGuard() {
+            if (ptr != nullptr && destroy != nullptr) destroy(ptr);
         }
-        if (! response_write_) {
-            response_have_byte_ = response_size_;
-            response_headers_.insert_or_assign("Content-Length", std::to_string(response_size_));
-            if (response_state_ == 0) response_state_ = 200;
-            setResponseState(response_state_);
-        } else {
-            SPDLOG_DEBUG("socket:{} lib response status: {}", sd_, response_state_);
-            response_.flush();
-            if (response_chunk_) {
-                const char *buf = "0\r\n\r\n";
-                int size = 5;
-                while (size > 0) {
+    } guard{entry->destroy, c};
+    applyConnectionHeader();
+    char filename[256] = {'\0'};
+    const std::string lib_dir = lib_file_.substr(0, lib_file_.find_last_of('/') + 1);
+    c->service(&request_, &response_, lib_dir, filename);
+    if (filename[0] != '\0' && ! response_write_) {
+        std::string name = filename;
+        if (name[0] != '/' && name[0] != '\\' && name.compare(0, lib_dir.size(), lib_dir) != 0) {
+            name = lib_dir + name;
+        }
+        initWriteFile(name);
+        return true;
+    }
+    if (! response_write_) {
+        response_have_byte_ = response_size_;
+        response_headers_.insert_or_assign("Content-Length", std::to_string(response_size_));
+        if (response_state_ == 0) response_state_ = 200;
+        setResponseState(response_state_);
+    } else {
+        SPDLOG_DEBUG("socket:{} lib response status: {}", sd_, response_state_);
+        response_.flush();
+        if (response_chunk_) {
+            const char *buf = "0\r\n\r\n";
+            int size = sizeof("0\r\n\r\n") - 1;
+            while (size > 0) {
 #ifdef HTTPS
-                    size_t len;
-                    int ret = SSL_write_ex(ssl_, buf, size, &len);
-                    if (ret == 0) {
-                        int err = SSL_get_error(ssl_, ret);
-                        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                size_t len;
+                int ret = SSL_write_ex(ssl_, buf, size, &len);
+                if (ret == 0) {
+                    int err = SSL_get_error(ssl_, ret);
+                    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                        if (! waitIo(err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, -1)) throw 103;
+                        continue;
+                    }
+                    if (err == SSL_ERROR_SYSCALL) {
+                        if (errno == EINTR) continue;
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            if (! waitIo(POLLOUT, -1)) throw 103;
                             continue;
                         }
-                        throw 103;
                     }
-                    size -= len;
-#else
-                    ssize_t len = send(sd_, buf, size, MSG_NOSIGNAL);
-                    if (len > 0) {
-                        size -= len;
-                    } else if (len < 0) {
-                        throw 103;
-                    } else {
-                        throw 3;
-                    }
-#endif
+                    throw 103;
                 }
+                buf += len;
+                size -= static_cast<int>(len);
+#else
+                ssize_t len = send(sd_, buf, size, MSG_NOSIGNAL);
+                if (len > 0) {
+                    buf += len;
+                    size -= static_cast<int>(len);
+                } else if (len < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        if (! waitIo(POLLOUT, -1)) throw 103;
+                        continue;
+                    }
+                    throw 103;
+                } else {
+                    throw 3;
+                }
+#endif
             }
         }
-    } catch (int except) {
-        (entry->destroy)(c);
-        throw except;
     }
-    (entry->destroy)(c);
     return true;
 }
 

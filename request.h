@@ -42,7 +42,7 @@ public:
     const std::map<std::string, std::string> &getParams() const;
     std::optional<std::string> getHeader(const std::string &key) const;
     std::optional<std::string> getParam(const std::string &key) const;
-    size_t read_body(char *dest, size_t len);
+    size_t read_body(char *dest, size_t len, int timeout_ms = -1);
 private:
     HttpConnect *conn_;
 };

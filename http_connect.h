@@ -12,6 +12,8 @@
 
 enum class STATE;
 
+namespace util { class IoDeadline; }
+
 class HttpConnect: public Task {
     constexpr static int MAX_BUFSIZE = 2048;
     friend class Request;
@@ -36,7 +38,8 @@ private:
     bool isKeepAlive() const;
     void applyConnectionHeader();
     void parseRequestBodyLength();
-    bool waitFd(short events);
+    bool waitIo(short events, int timeout_ms = -1);
+    bool waitIo(short events, const util::IoDeadline &deadline);
     void drainRequestBody();
     void init();
     void readData();

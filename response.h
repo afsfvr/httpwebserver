@@ -18,6 +18,7 @@ struct case_insensitive_compare {
 #endif
 
 class HttpConnect;
+namespace util { class IoDeadline; }
 class Response {
     Response(const Response &) = delete;
     Response &operator=(const Response &) = delete;
@@ -26,8 +27,8 @@ class Response {
 public:
     Response(HttpConnect *conn);
     void setContentLength(size_t len);
-    void sendError(int num, const std::string &errmsg = "");
-    void sendRedirect(const std::string &url);
+    void sendError(int num, const std::string &errmsg = "", int timeout_ms = -1);
+    void sendRedirect(const std::string &url, int timeout_ms = -1);
     void addCookie(const Cookie &cookie);
     const Cookie *getCookie(const std::string &name, const std::string &domain = "") const;
     std::set<Cookie> *getCookies();
@@ -35,15 +36,16 @@ public:
     void setHeader(const std::string &key, const std::string &value);
     std::string *getHeader(const std::string &key) const;
     std::map<std::string, std::string, case_insensitive_compare> *getHeaders();
-    void writeData(const void *buf, const size_t size);
-    void writeData(const std::string &str);
-    void writeFile(const std::string &filename);
-    void flush();
+    void writeData(const void *buf, const size_t size, int timeout_ms = -1);
+    void writeData(const std::string &str, int timeout_ms = -1);
+    void writeFile(const std::string &filename, int timeout_ms = -1);
+    void flush(int timeout_ms = -1);
     void setStatus(int status);
     int getStatus() const;
 private:
-    void writeLen(const void *buf, size_t size, int flags = 0) const;
-    void writeV(struct iovec *iov, int cnt) const;
+    void flush(const util::IoDeadline &deadline);
+    void writeLen(const void *buf, size_t size, const util::IoDeadline &deadline) const;
+    void writeV(struct iovec *iov, int cnt, const util::IoDeadline &deadline) const;
     std::string decimalToHex(size_t num) const;
 
     HttpConnect *conn_;

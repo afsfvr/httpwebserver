@@ -2,6 +2,7 @@
 #include "blacklist.h"
 #include "config.h"
 #include "http_connect.h"
+#include "util.h"
 
 Request::Request(HttpConnect *conn): conn_{conn} {}
 
@@ -85,7 +86,7 @@ std::optional<std::string> Request::getParam(const std::string &key) const {
     return std::nullopt;
 }
 
-size_t Request::read_body(char *dest, size_t len) {
+size_t Request::read_body(char *dest, size_t len, int timeout_ms) {
     if (len <= 0 || conn_ == nullptr || conn_->request_body_length_ <= 0) return 0;
     size_t size = 0;
     if (conn_->request_read_byte_ > 0) {
@@ -104,6 +105,7 @@ size_t Request::read_body(char *dest, size_t len) {
             conn_->request_read_byte_ = 0;
         }
     }
+    const util::IoDeadline deadline{ timeout_ms };
     size_t min = std::min(len, conn_->request_body_length_);
     while (min > 0) {
 #ifdef HTTPS
@@ -112,14 +114,37 @@ size_t Request::read_body(char *dest, size_t len) {
         if (ret == 0) {
             int err = SSL_get_error(conn_->ssl_, ret);
             if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (! conn_->waitIo(err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline)) {
+                    SPDLOG_DEBUG("socket:{},读取请求体等待超时,已读{}字节", conn_->sd_, size);
+                    return size;
+                }
                 continue;
+            }
+            if (err == SSL_ERROR_SYSCALL) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    if (! conn_->waitIo(POLLIN, deadline)) {
+                        SPDLOG_DEBUG("socket:{},读取请求体等待超时,已读{}字节", conn_->sd_, size);
+                        return size;
+                    }
+                    continue;
+                }
             }
             throw 2;
         }
 #else
         ssize_t tmp = recv(conn_->sd_, dest + size, min, 0);
-        if (tmp < 0) throw 2;
+        if (tmp < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (! conn_->waitIo(POLLIN, deadline)) {
+                    SPDLOG_DEBUG("socket:{},读取请求体等待超时,已读{}字节", conn_->sd_, size);
+                    return size;
+                }
+                continue;
+            }
+            throw 2;
+        }
 #endif
         if (tmp == 0) throw 1;
         size += tmp;

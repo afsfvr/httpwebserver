@@ -3,6 +3,25 @@
 
 namespace util {
 
+class IoDeadline {
+public:
+    explicit IoDeadline(int timeout_ms): infinite_{ timeout_ms < 0 },
+          deadline_{ infinite_ ? time_point{} : clock::now() + std::chrono::milliseconds(timeout_ms) } {}
+
+    // 剩余毫秒；永久等待返回 -1，已到期返回 0
+    int remainingMs() const {
+        if (infinite_) return -1;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - clock::now()).count();
+        return left > 0 ? static_cast<int>(left) : 0;
+    }
+
+private:
+    using clock = std::chrono::steady_clock;
+    using time_point = clock::time_point;
+    bool infinite_;
+    time_point deadline_;
+};
+
 // ---------------- 日期 ----------------
 
 // 当前时间的HTTP日期字符串，每线程缓存整秒精度结果，避免每请求重复 gmtime/strftime 开销。
