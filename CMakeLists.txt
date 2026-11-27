@@ -15,7 +15,7 @@ set(NOCOLOR "${ESC}[0m")
 option(LOG "Enable log" ON)
 option(REDIS "Enable redis" OFF)
 option(HTTPS "Enable https" OFF)
-option(BUILD_WEBAPPS "Build all webapps modules" OFF)
+option(BUILD_WEBAPPS "Build all webapps modules" ON)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build." FORCE)

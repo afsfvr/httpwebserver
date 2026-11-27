@@ -110,7 +110,7 @@ void BaseClass::service(Request *request, Response *response, const std::string 
         }
     } else if (method == "HEAD") {
         const std::string &url = request->getUrl();
-        if (url.size() > 1 && url.rfind('/') != 0) {
+        if (url.size() > 1 && url.rfind('/') == 0) {
             response->sendRedirect(url + '/');
             return;
         }

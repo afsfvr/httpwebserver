@@ -45,8 +45,13 @@ const std::string &Request::getPeerIp() const {
 bool Request::banIp() const {
     if (conn_ == nullptr) return false;
     const std::string &target = conn_->client_ip_resolved_ ? conn_->ip_ : conn_->peer_ip_;
-    if (Config::getInstance()->isTrustedProxy(target)) return false;
-    return BlackList::getInstance()->add(target, true);
+    if (Config::getInstance()->isTrustedProxy(target)) {
+        SPDLOG_DEBUG("ip {} 为可信代理，跳过主动封禁", target);
+        return false;
+    }
+    if (! BlackList::getInstance()->add(target, true)) return false;
+    SPDLOG_INFO("ip {} 被业务主动加入黑名单", target);
+    return true;
 }
 
 bool Request::recordAbnormal() const {

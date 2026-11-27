@@ -136,6 +136,7 @@ bool BlackList::recordAbnormal(const std::string & ip, int threshold, int window
     const auto now = Clock::now();
     const auto window_duration = std::chrono::seconds(window);
     bool banned = false;
+    int count = 0;
     {
         std::lock_guard<std::mutex> lock(counter_mutex_);
         if (now - last_cleanup_ >= window_duration) {
@@ -156,6 +157,7 @@ bool BlackList::recordAbnormal(const std::string & ip, int threshold, int window
         } else {
             ++counter.count;
         }
+        count = counter.count;
         if (counter.count >= threshold) {
             counters_.erase(trimmed);
             banned = true;
@@ -165,6 +167,8 @@ bool BlackList::recordAbnormal(const std::string & ip, int threshold, int window
     if (banned) {
         SPDLOG_WARN("ip {} 在{}秒内异常请求达到{}次，自动加入黑名单", trimmed, window, threshold);
         add(trimmed, true);
+    } else {
+        SPDLOG_INFO("ip {} 上报异常请求，当前计数 {}/{}，统计窗口 {} 秒", trimmed, count, threshold, window);
     }
     return banned;
 }
